@@ -126,7 +126,7 @@ pub fn running_exes() -> Vec<PathBuf> {
     tray_windows().into_iter().filter_map(|(_, process)| process_exe(process)).collect()
 }
 
-fn process_exe(id: u32) -> Option<PathBuf> {
+pub(crate) fn process_exe(id: u32) -> Option<PathBuf> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
         if process == 0 {

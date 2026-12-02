@@ -6,13 +6,15 @@ use std::mem::{size_of, transmute, zeroed};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HWND, LPARAM,
     LRESULT, POINT, RECT, STILL_ACTIVE, WPARAM,
 };
-use windows_sys::Win32::Graphics::Dwm::{DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_CLOAKED, DwmEnableBlurBehindWindow, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, RGN_OR, SetWindowRgn,
@@ -39,15 +41,16 @@ use windows_sys::Win32::UI::Shell::{
     ABM_GETTASKBARPOS, APPBARDATA, DefSubclassProc, SHAppBarMessage, SetWindowSubclass, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EnumThreadWindows, GA_ROOT, GetAncestor,
-    GetClassNameW, GetClientRect, GetCursorPos, GWL_EXSTYLE, GetForegroundWindow, GetMessageW, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IDOK, IDYES, IsIconic, IsWindow,
+    DispatchMessageW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EnumThreadWindows, EnumWindows, GA_ROOT,
+    GetAncestor, GetClassNameW, GetClientRect, GetCursorPos, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDOK, IDYES, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, MA_NOACTIVATE, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_YESNO,
     MONITORINFOF_PRIMARY, MSG, MessageBoxW, STYLESTRUCT, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, ShowWindow,
     SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW,
     SetWindowPos, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_MOUSEACTIVATE,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_SIZE, WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WindowFromPoint,
+    WS_CAPTION, WS_EX_TOPMOST, WindowFromPoint,
 };
 
 /// claude.ai's page of plan usage.
@@ -440,14 +443,16 @@ unsafe extern "system" fn panel_window(
     match message {
         // Returning 0 leaves the proposed rectangle as is: the client area is the whole window.
         WM_NCCALCSIZE if wparam != 0 => return 0,
-        // winit keeps a title bar style on borderless windows, and with the window cut to a
-        // region Windows draws that title bar itself, over the panel, for a frame whenever the
-        // panel gains or loses the keyboard. An lParam of -1 tells it not to; winit still hears
-        // of the change.
+        // With the window cut to a region, Windows draws a title bar itself, over the panel, for
+        // a frame whenever the panel gains or loses the keyboard, title bar style or not. An
+        // lParam of -1 tells it not to; winit still hears of the change.
         WM_NCACTIVATE => return unsafe { DefSubclassProc(window, message, wparam, -1) },
-        // winit rewrites the extended style whenever the window shows, hides or changes level.
+        // winit rewrites both styles whenever the window shows, hides or changes level.
         WM_STYLECHANGING if wparam as i32 == GWL_EXSTYLE => unsafe {
             (*(lparam as *mut STYLESTRUCT)).styleNew |= WS_EX_TOOLWINDOW;
+        },
+        WM_STYLECHANGING if wparam as i32 == GWL_STYLE => unsafe {
+            (*(lparam as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION;
         },
         // The new width and height are the low and high words.
         WM_SIZE => cut_corners(window, (lparam & 0xffff) as i32, (lparam >> 16 & 0xffff) as i32),
@@ -459,7 +464,7 @@ unsafe extern "system" fn panel_window(
 
 /// Sets up the panel's borderless window: its client area covers all of it, it's see-through,
 /// it's cut to the panel's rounded corners as it resizes (see [`round_corners`]), and it's a
-/// tool window.
+/// tool window without a title bar.
 ///
 /// egui asks winit for a drop shadow on every borderless window, which winit gets by moving
 /// the client area down a pixel: that leaves a line along the top and cuts the bottom row (the
@@ -467,11 +472,12 @@ unsafe extern "system" fn panel_window(
 ///
 /// Tools that arrange app windows leave tool windows alone. One that moved new windows to the
 /// cursor's monitor also put the panel back to its first size, cropping it. It also keeps the
-/// panel out of Alt+Tab.
+/// panel out of Alt+Tab. See [`no_title_bar`] for the title bar.
 pub fn set_up_panel(window: HWND) {
     unsafe {
         SetWindowSubclass(window, Some(panel_window), 1, 0);
         SetWindowLongW(window, GWL_EXSTYLE, GetWindowLongW(window, GWL_EXSTYLE) | WS_EX_TOOLWINDOW as i32);
+        no_title_bar(window);
         let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         SetWindowPos(window, 0, 0, 0, 0, 0, flags);
     }
@@ -659,6 +665,9 @@ unsafe extern "system" fn pet_window(
         WM_STYLECHANGING if wparam as i32 == GWL_EXSTYLE => unsafe {
             (*(lparam as *mut STYLESTRUCT)).styleNew |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         },
+        WM_STYLECHANGING if wparam as i32 == GWL_STYLE => unsafe {
+            (*(lparam as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION;
+        },
         // Clicking him leaves the keyboard with whatever had it.
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         // His own steps go ahead, but winit hears nothing moved (see place_window).
@@ -682,10 +691,20 @@ pub fn set_up_pet(window: HWND) {
         SetWindowSubclass(window, Some(pet_window), 2, 0);
         let style = GetWindowLongW(window, GWL_EXSTYLE) | (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as i32;
         SetWindowLongW(window, GWL_EXSTYLE, style);
+        no_title_bar(window);
         let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
         SetWindowPos(window, 0, 0, 0, 0, 0, flags);
     }
     see_through(window);
+}
+
+/// Takes away the title bar style that winit keeps on borderless windows, though nothing draws
+/// one. Window tools go by that style: with it, the Windhawk mod Win+D per monitor took the
+/// panel for an ordinary window, minimized it and turned always on top off. It leaves windows
+/// alone that are always on top, tool windows and without a title bar. The windows' subclasses
+/// keep it off as winit rewrites the style.
+fn no_title_bar(window: HWND) {
+    unsafe { SetWindowLongW(window, GWL_STYLE, GetWindowLongW(window, GWL_STYLE) & !(WS_CAPTION as i32)) };
 }
 
 /// Set while [`place_window`] moves the desktop pet.
@@ -785,21 +804,111 @@ pub fn full_screen_at(x: i32, y: i32) -> bool {
     }
 }
 
-/// The panel's windows (one on each monitor it shows on) kept behind the others while their
-/// flag is set.
-static BOTTOM: Mutex<Vec<(HWND, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+/// The panel's windows (one on each monitor it shows on), each with a flag that's set while it's
+/// kept behind the other windows, on the desktop, rather than above them.
+static KEPT: Mutex<Vec<(HWND, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
 
 unsafe extern "system" fn on_window_event(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     let front = unsafe { GetForegroundWindow() };
-    let kept = BOTTOM.lock().unwrap().iter().any(|(window, active)| *window == front && active.load(Ordering::Relaxed));
-    if kept {
-        // Clicked or being dragged: drop back behind other windows once the mouse is released.
-        while left_button_down() {
-            std::thread::sleep(Duration::from_millis(50));
+    let kept: Vec<_> = KEPT.lock().unwrap().iter().map(|(window, bottom)| (*window, bottom.load(Ordering::Relaxed))).collect();
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    for (window, bottom) in kept {
+        if bottom && window == front {
+            // Clicked or being dragged: drop back behind other windows once the mouse is released.
+            while left_button_down() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe { SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, flags) };
+        } else if !bottom && let Some(why) = dropped(window) {
+            crate::log::warn!("Something dropped the panel behind other windows ({why}), so Cuota put it back on top");
+            unsafe { SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, flags) };
         }
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-        unsafe { SetWindowPos(front, HWND_BOTTOM, 0, 0, 0, 0, flags) };
     }
+}
+
+/// Why `window`, which should be above all other windows, has dropped behind some, if it has.
+///
+/// Windows can leave a topmost window among the ordinary ones while still marking it topmost,
+/// so it never comes back up by itself. On 2026-12-02 the panel, and topmost windows of several
+/// other programs, sat beneath ordinary windows after days of sleeps and wakes; what put them
+/// there is unknown. A Windhawk mod that restores windows after Win+D also takes topmost away.
+fn dropped(window: HWND) -> Option<String> {
+    unsafe {
+        if IsWindowVisible(window) == 0 || IsIconic(window) != 0 {
+            return None;
+        }
+        if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+            return Some("it was no longer kept on top".to_owned());
+        }
+    }
+    covered_by(window).map(|cover| format!("{} was over it", describe(cover)))
+}
+
+/// The first window in front of `window` that isn't topmost: on screen, not minimized, and in
+/// the same layer as it. None can be in front of a topmost window that's where it belongs.
+fn covered_by(window: HWND) -> Option<HWND> {
+    struct Search {
+        window: HWND,
+        band: Option<u32>,
+        cover: HWND,
+    }
+    unsafe extern "system" fn check(other: HWND, search: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(search as *mut Search) };
+        // Windows lists them front to back, so the ones after it are behind it.
+        if other == search.window {
+            return 0;
+        }
+        let shows = unsafe { IsWindowVisible(other) != 0 && IsIconic(other) == 0 } && !cloaked(other);
+        let topmost = unsafe { GetWindowLongW(other, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST != 0;
+        let other_layer = search.band.zip(band(other)).is_some_and(|(its, theirs)| its != theirs);
+        if shows && !topmost && !other_layer {
+            search.cover = other;
+            return 0;
+        }
+        1
+    }
+    let mut search = Search { window, band: band(window), cover: 0 };
+    unsafe { EnumWindows(Some(check), &mut search as *mut Search as LPARAM) };
+    (search.cover != 0).then_some(search.cover)
+}
+
+/// Which of Windows' layers a window is in. Programs' windows share one, topmost or not; the
+/// Start menu, notifications and the taskbar's tooltips are in layers above it, and needn't be
+/// topmost to show over it. Windows doesn't document this, so `None` if it can't say.
+fn band(window: HWND) -> Option<u32> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    type GetWindowBand = unsafe extern "system" fn(HWND, *mut u32) -> BOOL;
+    static GET_WINDOW_BAND: OnceLock<Option<GetWindowBand>> = OnceLock::new();
+    let get_window_band = *GET_WINDOW_BAND.get_or_init(|| unsafe {
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        let found = GetProcAddress(user32, c"GetWindowBand".as_ptr().cast());
+        found.map(|found| transmute::<unsafe extern "system" fn() -> isize, GetWindowBand>(found))
+    });
+    let mut band = 0;
+    (unsafe { get_window_band?(window, &mut band) } != 0).then_some(band)
+}
+
+/// Windows keeps the window from showing without hiding it: a suspended Store app, or one on
+/// another virtual desktop.
+fn cloaked(window: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let size = size_of::<u32>() as u32;
+    let attribute = DWMWA_CLOAKED as u32;
+    let result = unsafe { DwmGetWindowAttribute(window, attribute, &mut cloaked as *mut u32 as *mut c_void, size) };
+    result >= 0 && cloaked != 0
+}
+
+/// Another program's window as the log names it: its program and its class, never its title,
+/// which can say what someone's working on.
+fn describe(window: HWND) -> String {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut process) };
+    let program = crate::install::process_exe(process)
+        .and_then(|exe| exe.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "another program".to_owned());
+    let mut class = [0u16; 128];
+    let length = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) }.max(0) as usize;
+    format!("{program}'s {} window", String::from_utf16_lossy(&class[..length]))
 }
 
 /// Why a panel window that Cuota shows isn't on screen, if something else put it away: hidden,
@@ -838,18 +947,22 @@ pub fn bring_back(window: HWND, on_top: bool) {
     }
 }
 
-/// Desktop mode: Windows raises a window when it's clicked, so this sends it back behind the
-/// others afterwards, while `active` is set. Event-driven (activation and finished drags in
+/// Keeps a panel window where its mode puts it. On the desktop, while `bottom` is set: Windows
+/// raises a window when it's clicked, so this sends it back behind the others afterwards.
+/// Otherwise above all other windows, putting it back on top if it has dropped behind them (see
+/// [`dropped`]). Event-driven (any program's window coming to the front, and finished drags in
 /// this process, watched by one thread for all the windows), so it costs nothing while idle.
-pub fn keep_at_bottom(window: HWND, active: Arc<AtomicBool>) {
-    let mut kept = BOTTOM.lock().unwrap();
+pub fn keep_in_place(window: HWND, bottom: Arc<AtomicBool>) {
+    let mut kept = KEPT.lock().unwrap();
     kept.retain(|&(window, _)| unsafe { IsWindow(window) } != 0);
-    kept.push((window, active));
+    kept.push((window, bottom));
     static WATCH: Once = Once::new();
     WATCH.call_once(|| {
         std::thread::spawn(|| unsafe {
-            for event in [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND] {
-                SetWinEventHook(event, event, 0, Some(on_window_event), std::process::id(), 0, WINEVENT_OUTOFCONTEXT);
+            // Any program's window coming to the front, which is when a dropped panel ends up
+            // beneath one (process 0 is all of them), and this process's finished drags.
+            for (event, process) in [(EVENT_SYSTEM_FOREGROUND, 0), (EVENT_SYSTEM_MOVESIZEEND, std::process::id())] {
+                SetWinEventHook(event, event, 0, Some(on_window_event), process, 0, WINEVENT_OUTOFCONTEXT);
             }
             let mut message: MSG = zeroed();
             while GetMessageW(&mut message, 0, 0, 0) > 0 {
@@ -937,6 +1050,57 @@ mod tests {
             assert!(inside(0, 40) && inside(199, 40) && inside(100, 0) && inside(100, 79));
             DeleteObject(region);
             DestroyWindow(window);
+        }
+    }
+
+    #[test]
+    fn the_panel_and_the_pet_have_no_title_bar_whatever_rewrites_their_style() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW};
+        unsafe {
+            let class = wide("STATIC");
+            for set_up in [set_up_panel, set_up_pet] {
+                // winit's borderless windows keep a title bar style, as this one starts with.
+                let style = WS_OVERLAPPEDWINDOW;
+                let window = CreateWindowExW(0, class.as_ptr(), null(), style, -30000, -30000, 60, 40, 0, 0, 0, null());
+                assert_ne!(window, 0);
+                assert_ne!(GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION, 0);
+                set_up(window);
+                assert_eq!(GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION, 0);
+                // As winit writes its styles back whenever the window shows, hides or changes level.
+                SetWindowLongW(window, GWL_STYLE, (GetWindowLongW(window, GWL_STYLE) as u32 | WS_CAPTION) as i32);
+                assert_eq!(GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION, 0);
+                assert_ne!(GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW, 0);
+                DestroyWindow(window);
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_beneath_an_ordinary_window_has_dropped() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP, WS_VISIBLE};
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe {
+            let class = wide("STATIC");
+            // Off every monitor, so nothing shows, though Windows counts them as on screen.
+            let make = |topmost| {
+                let style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | topmost;
+                CreateWindowExW(style, class.as_ptr(), null(), WS_POPUP | WS_VISIBLE, -30000, -30000, 60, 40, 0, 0, 0, null())
+            };
+            let (panel, other) = (make(WS_EX_TOPMOST), make(0));
+            assert!(panel != 0 && other != 0);
+            assert_eq!(dropped(panel), None, "covered by {:?}", covered_by(panel));
+            // Taken off the top, as the Win+D mod does to the windows it brings back.
+            SetWindowPos(panel, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            assert!(dropped(panel).is_some());
+            // Then passed by an ordinary window, brought forward the way that mod does it.
+            SetWindowPos(other, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            SetWindowPos(other, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+            assert_eq!(covered_by(panel), Some(other));
+            // What the watcher does about it.
+            SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, flags);
+            assert_eq!(dropped(panel), None);
+            DestroyWindow(panel);
+            DestroyWindow(other);
         }
     }
 }

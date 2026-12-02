@@ -1054,7 +1054,7 @@ impl Overlay {
                 && let Some(window) = win::own_window(&title)
             {
                 win::set_up_panel(window);
-                win::keep_at_bottom(window, self.keep_bottom.clone());
+                win::keep_in_place(window, self.keep_bottom.clone());
                 copy.window = Some(window);
             }
             if let Some(window) = copy.window {
@@ -2181,7 +2181,7 @@ impl eframe::App for Overlay {
             && let Some(window) = native_window(frame)
         {
             win::set_up_panel(window);
-            win::keep_at_bottom(window, self.keep_bottom.clone());
+            win::keep_in_place(window, self.keep_bottom.clone());
             win::use_exe_icon(window);
             self.main.window = Some(window);
         }
